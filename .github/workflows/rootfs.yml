@@ -714,7 +714,7 @@ jobs:
                   source_digest = hashlib.sha256(handle.read()).hexdigest()
               manifest['sourceUrl'] = (
                   f"https://github.com/{os.environ['GITHUB_REPOSITORY']}"
-                  f"/releases/download/asterpilot-android-latest/{source_name}")
+                  f"/releases/download/azurpilot-android-latest/{source_name}")
               manifest['sourceSha256'] = source_digest
               manifest['sourceSize'] = os.path.getsize(source_name)
 
