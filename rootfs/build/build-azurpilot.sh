@@ -305,19 +305,19 @@ for _d in usr opt var etc root; do
 done
 echo "--- opt/* ---"
 du -sx --block-size=1M "$ROOTFS_DIR"/opt/* 2>/dev/null | sort -rn | head -12 \
-    | awk '{n=split($2,a,"/"); printf "  %-30s %6d MB\n", a[n], $1}'
+    | awk '{n=split($2,a,"/"); printf "  %-30s %6d MB\n", a[n], $1}' || true
 echo "--- venv site-packages top15 ---"
 du -sx --block-size=1M "$ROOTFS_DIR/opt/azurpilot-venv/lib/python3.14/site-packages"/* 2>/dev/null \
-    | sort -rn | head -15 | awk '{n=split($2,a,"/"); printf "  %-34s %6d MB\n", a[n], $1}'
+    | sort -rn | head -15 | awk '{n=split($2,a,"/"); printf "  %-34s %6d MB\n", a[n], $1}' || true
 echo "--- usr/* ---"
 du -sx --block-size=1M "$ROOTFS_DIR"/usr/* 2>/dev/null | sort -rn | head -10 \
-    | awk '{n=split($2,a,"/"); printf "  %-24s %6d MB\n", a[n], $1}'
+    | awk '{n=split($2,a,"/"); printf "  %-24s %6d MB\n", a[n], $1}' || true
 echo "--- .git ---"
 du -sx --block-size=1M "$ROOTFS_DIR/opt/azurpilot/.git" 2>/dev/null \
     | awk '{printf "  %-24s %6d MB\n", ".git", $1}'
 echo "--- files >20MB top15 ---"
 find "$ROOTFS_DIR" -xdev -type f -size +20M -printf '%s\t%p\n' 2>/dev/null | sort -rn | head -15 \
-    | awk -F'\t' '{printf "  %7.1f MB %s\n", $1/1048576, $2}'
+    | awk -F'\t' '{printf "  %7.1f MB %s\n", $1/1048576, $2}' || true
 echo "=== ROOTFS_SIZE_AUDIT_END ==="
 
 XZ_OPT=-T0 tar --one-file-system -C "$ROOTFS_DIR" -cJf "$DIST_DIR/rootfs.tar.xz" .
