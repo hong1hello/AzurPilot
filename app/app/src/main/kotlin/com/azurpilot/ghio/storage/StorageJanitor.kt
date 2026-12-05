@@ -76,6 +76,10 @@ class StorageJanitor(
 
         // 3. 孤儿：更新链路异常退出后留下的占位目录与下载残包。
         accumulate(deleteOrphan(File(filesDir, "rootfs.tmp"), ORPHAN_STAGING_MS))
+        // 热更的暂存目录：源码包解开后约 300 MB，更新异常退出会整棵留下。
+        // The hot-update staging tree: ~300 MB once the source archive is extracted,
+        // and a crashed update leaves the whole thing behind.
+        accumulate(deleteOrphan(File(filesDir, UPDATE_WORKSPACE), ORPHAN_STAGING_MS))
         accumulate(deleteOrphan(File(filesDir, "rootfs.previous"), ORPHAN_PREVIOUS_MS))
         accumulate(deleteOrphan(File(filesDir, ARCHIVE_NAME), ORPHAN_ARCHIVE_MS))
 
@@ -201,6 +205,9 @@ class StorageJanitor(
 
         /** 日志目录收敛目标 800 MB / target size after a trim. */
         const val LOG_TARGET_BYTES = 800L * 1024 * 1024
+
+        /** 热更暂存目录名，与运行时 workspace() 保持一致 / hot-update staging dir name. */
+        const val UPDATE_WORKSPACE = "azurpilot-update"
 
         /** staging 目录被视为孤儿的时长：整包更新最长约 30 分钟 / staging is orphaned after 6 h. */
         const val ORPHAN_STAGING_MS = 6L * 60 * 60 * 1000

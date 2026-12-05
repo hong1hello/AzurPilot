@@ -117,6 +117,22 @@ class StorageJanitorTest {
     }
 
     @Test
+    fun `removes an abandoned hot-update staging tree`() {
+        val rootfs = deployedRootfs()
+        val stage = File(tmp.root, "azurpilot-update").apply { mkdirs() }
+        File(stage, "source/module/api/app.py").apply {
+            parentFile.mkdirs()
+            writeBytes(ByteArray(4096))
+        }
+        stage.setLastModified(now - TimeUnit.DAYS.toMillis(1))
+
+        val janitor = StorageJanitor(rootfs, tmp.root, clock = { now })
+        janitor.clean()
+
+        assertFalse("一天前残留的热更暂存应被清理", stage.exists())
+    }
+
+    @Test
     fun `removes a stale download archive`() {
         val rootfs = deployedRootfs()
         val archive = File(tmp.root, "rootfs-autoupdate.tar.xz")
