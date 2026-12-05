@@ -110,9 +110,11 @@ guest npm --version
 guest git --version
 mkdir -p "$ROOTFS_DIR/opt/update-verification/tests" "$ROOTFS_DIR/opt/update-verification/overlays"
 cp "$REPO_ROOT/rootfs/tests/test_android_update.py" "$ROOTFS_DIR/opt/update-verification/tests/"
+cp "$REPO_ROOT/rootfs/tests/test_android_update_host_source.py" "$ROOTFS_DIR/opt/update-verification/tests/"
 cp "$REPO_ROOT/rootfs/overlays/android_update.py" "$ROOTFS_DIR/opt/update-verification/overlays/"
 cp "$REPO_ROOT/rootfs/overlays/android_host.py" "$ROOTFS_DIR/opt/update-verification/overlays/"
 guest python3 /opt/update-verification/tests/test_android_update.py
+guest python3 /opt/update-verification/tests/test_android_update_host_source.py
 rm -rf "$ROOTFS_DIR/opt/update-verification"
 # uv 是静态链接单文件，直接从 runner 复制进 rootfs，无需在 guest 内再安装一遍。
 cp -L "$(command -v uv)" "$ROOTFS_DIR/usr/local/bin/uv"
@@ -320,3 +322,16 @@ echo "=== ROOTFS_SIZE_AUDIT_END ==="
 
 XZ_OPT=-T0 tar --one-file-system -C "$ROOTFS_DIR" -cJf "$DIST_DIR/rootfs.tar.xz" .
 sha256sum "$DIST_DIR/rootfs.tar.xz"
+
+# 渠道源码包：手机到 GitHub 的 git 传输不可用（fetch 直接报 invalid index-pack），
+# 热更只能靠普通 HTTPS 下载。这里把源码打成与 rootfs 同渠道的资产，热更时
+# 下载它 + 前端 dist 即可，全程不碰 git，也不再需要在镜像里留 462 MB 的 .git。
+# Channel source archive: the phone cannot use the git transport, so hot updates
+# download this asset over plain HTTPS instead. Excludes the shallow-clone objects,
+# the venv (owned by the full rootfs), user config, logs, and frontend artifacts.
+SOURCE_PKG="$DIST_DIR/source-${SOURCE_COMMIT}.tar.xz"
+XZ_OPT=-T0 tar --one-file-system -C "$ROOTFS_DIR/opt/azurpilot" \
+    --exclude='./.git' --exclude='./.venv' --exclude='./config' --exclude='./log' \
+    --exclude='./frontend/dist' --exclude='./frontend/node_modules' \
+    -cJf "$SOURCE_PKG" .
+sha256sum "$SOURCE_PKG"

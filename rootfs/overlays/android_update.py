@@ -28,7 +28,9 @@ import re
 import shutil
 import subprocess
 import sys
+import tarfile
 import time
+import urllib.request
 
 
 STATE_FILE = 'config/android-update-state.json'
@@ -166,6 +168,201 @@ def workspace(root):
     return Path(root).parent / 'azurpilot-update'
 
 
+# ── 宿主渠道源码包 ───────────────────────────────────────────────────────────
+# 手机到 GitHub 的 git 传输不可用（fetch 直接报 invalid index-pack output），
+# ghproxy 一类镜像也只代理 release 资产与 archive，不代理 git smart HTTP。
+# 宿主发布渠道本来就能下（前端 dist 一直走这里），所以把源码也做成渠道资产：
+# 热更变成「下载源码 tar.xz + 下载前端 dist + tar 覆盖」，全程不碰 git。
+# The phone cannot reach GitHub over the git transport, and ghproxy-style mirrors
+# only proxy release assets/archives, not git smart HTTP. The host release channel
+# already works (the frontend dist has always come from there), so the source tree
+# becomes a channel asset too: two plain HTTP downloads plus one tar overlay.
+DIST_ENV = 'AZURPILOT_ANDROID_DIST_BASE'
+SOURCE_TAR_KEY = 'sourceUrl'
+SOURCE_SHA_KEY = 'sourceSha256'
+SOURCE_UA = 'Mozilla/5.0 (X11; Linux aarch64) AzurPilot-Android-Source'
+# 覆盖源码时不能碰的四类路径：用户配置、运行日志、前端产物、依赖目录。
+SOURCE_EXCLUDES = ('./config', './log', './frontend/dist', './frontend/node_modules')
+
+
+_HOST_LATEST_CACHE = {'at': 0.0, 'data': {}}
+
+
+def host_latest(root=None, ttl=60):
+    """读宿主发布渠道的 latest.json；60 秒内复用同一份结果。
+
+    宿主会高频轮询状态接口，每次都发一次 HTTPS 请求会把「检查更新」
+    变成网络压力测试；60 秒窗口足够让手动点击看到最新值。
+
+    Returns:
+        dict: 渠道清单；任何网络或格式错误都退化为空字典，由调用方判定失配。
+    """
+    base = os.environ.get(DIST_ENV, '').strip().rstrip('/')
+    if not base:
+        return {}
+    if ttl > 0 and _HOST_LATEST_CACHE['data'] and \
+            time.monotonic() - _HOST_LATEST_CACHE['at'] < ttl:
+        return _HOST_LATEST_CACHE['data']
+    request = urllib.request.Request(
+        f'{base}/latest.json',
+        headers={'User-Agent': SOURCE_UA, 'Cache-Control': 'no-cache'})
+    try:
+        with urllib.request.urlopen(request, timeout=20) as response:
+            payload = json.loads(response.read().decode('utf-8', 'replace'))
+    except (OSError, ValueError):
+        return {}
+    if not isinstance(payload, dict):
+        return {}
+    _HOST_LATEST_CACHE.update(at=time.monotonic(), data=payload)
+    return payload
+
+
+def mirror_url(url):
+    """给 GitHub 仓库地址套上宿主注入的镜像前缀（ghproxy 形态）。
+
+    实测 ghproxy.net 支持 ls-remote，但不支持 fetch 的 pack 传输；所以它只在
+    「渠道没有源码包」的兜底路径上用来探测提交，真正拉源码走渠道 tar.xz。
+
+    Args:
+        url (str): 原始仓库地址。
+
+    Returns:
+        str: 套了前缀的地址；未注入镜像或非 GitHub 地址时原样返回。
+    """
+    mirror = os.environ.get('AZURPILOT_ANDROID_GIT_MIRROR', '').strip()
+    if not mirror.startswith(('http://', 'https://')):
+        return url
+    mirror = mirror.rstrip('/')
+    if url.startswith(mirror):
+        return url
+    if not url.startswith(('https://github.com/', 'http://github.com/')):
+        return url
+    return f'{mirror}/{url}'
+
+
+def channel_source_target(root=None):
+    """返回渠道上可热更的运行时提交；没有源码包时返回空串。
+
+    只有 ``azurpilotCommit`` 与 ``sourceUrl`` 同时具备才算可用：缺源码包时必须
+    回落 git 路径，否则会把「渠道还没发这个包」变成一条新的必失败路径。
+    """
+    manifest = host_latest(root)
+    commit = str(manifest.get('azurpilotCommit') or '')
+    if not re.fullmatch(r'[0-9a-f]{40}', commit):
+        return ''
+    return commit if manifest.get(SOURCE_TAR_KEY) else ''
+
+
+def download_source(root, target, destination, timeout=3600):
+    """下载与 target 匹配的渠道源码包并校验 SHA-256。
+
+    Raises:
+        RuntimeError: 渠道没有该提交的源码包、下载失败或校验不符。
+    """
+    manifest = host_latest(root)
+    url = str(manifest.get(SOURCE_TAR_KEY) or '')
+    expected = str(manifest.get(SOURCE_SHA_KEY) or '').lower()
+    commit = str(manifest.get('azurpilotCommit') or '')
+    if not url:
+        raise RuntimeError('宿主渠道未提供源码包（sourceUrl 缺失），请更新 APK')
+    if commit and commit != target:
+        raise RuntimeError('渠道源码包与目标提交不一致，稍后再试')
+    digest = hashlib.sha256()
+    request = urllib.request.Request(url, headers={'User-Agent': SOURCE_UA})
+    try:
+        with urllib.request.urlopen(request, timeout=timeout) as response, \
+                open(destination, 'wb') as out:
+            while True:
+                chunk = response.read(262144)
+                if not chunk:
+                    break
+                digest.update(chunk)
+                out.write(chunk)
+    except OSError as error:
+        raise RuntimeError(f'源码包下载失败：{error}') from error
+    actual = digest.hexdigest()
+    if expected and actual != expected:
+        destination.unlink(missing_ok=True)
+        raise RuntimeError(f'源码包校验失败：期望 {expected[:12]}…，实际 {actual[:12]}…')
+    module_logger().info(f'[Android-热更] 源码包就绪 {destination.stat().st_size // 1048576} MB')
+
+
+def module_logger():
+    """延迟取运行时 logger，避免模块导入期循环依赖。"""
+    from module.logger import logger
+    return logger
+
+
+def extract_source(archive, destination):
+    """把渠道源码包解到 destination（包内就是源码根）。"""
+    with tarfile.open(archive, 'r:xz') as tar:
+        tar.extractall(destination, filter='data')
+
+
+def backup_tree(root, archive):
+    """把正式源码打成回滚备份，排除配置/日志/前端产物。"""
+    subprocess.run(
+        ['tar', '-C', str(root), '-czf', str(archive),
+         *[f'--exclude={item}' for item in SOURCE_EXCLUDES], '.'],
+        check=True, capture_output=True, timeout=1800)
+
+
+def restore_tree(root, archive):
+    """用备份覆盖回正式源码。"""
+    subprocess.run(['tar', '-C', str(root), '-xzf', str(archive)],
+                   check=True, capture_output=True, timeout=1800)
+
+
+def overlay_tree(source, root):
+    """把候选源码覆盖到正式目录，保留配置、日志与前端产物。
+
+    用 tar 管道而不是 shutil 逐文件复制：一次遍历就完成，300 MB 级源码在手机上
+    才不会卡住；上游删掉的文件会作为残留留下，不影响 import 与运行。
+
+    Raises:
+        RuntimeError: 任一端的 tar 失败。
+    """
+    producer = subprocess.Popen(
+        ['tar', '-C', str(source), '-cf', '-',
+         *[f'--exclude={item}' for item in SOURCE_EXCLUDES], '.'],
+        stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    consumer = subprocess.run(['tar', '-C', str(root), '-xf', '-'],
+                              stdin=producer.stdout, capture_output=True)
+    producer.stdout.close()
+    code = producer.wait()
+    producer.stderr.close()
+    if code != 0 or consumer.returncode != 0:
+        detail = (consumer.stderr or b'').decode('utf-8', 'replace')[-200:]
+        raise RuntimeError(f'源码覆盖失败：{detail or f"tar 退出码 {code}/{consumer.returncode}"}')
+
+
+def try_host_dist(module, candidate, commit):
+    """优先用渠道预构建前端，省掉手机上的 npm 安装与编译。
+
+    渠道只对「我们自己构建的那个提交」发布 dist，所以先把这个提交写进候选目录的
+    BUILD_MANIFEST，让上游 `_android_fetch_dist` 按它拼地址并校验指纹。
+
+    Returns:
+        bool: 命中并校验通过返回 True；任何失败都返回 False 交给本地构建。
+    """
+    manifest_path = Path(candidate) / 'BUILD_MANIFEST'
+    try:
+        manifest = json.loads(manifest_path.read_text(encoding='utf-8'))
+    except (OSError, ValueError):
+        return False
+    if manifest.get('azurpilot_commit') != commit:
+        manifest['azurpilot_commit'] = commit
+        try:
+            manifest_path.write_text(json.dumps(manifest, indent=2) + '\n', encoding='utf-8')
+        except OSError:
+            return False
+    try:
+        module._android_fetch_dist(Path(candidate) / 'frontend', Path(candidate))
+    except Exception as error:
+        module.logger.warning(f'[Android-热更] 预构建前端不可用，改为本地构建：{error}')
+        return False
+    return True
+
 def ensure_reload(root):
     """为本地热更启用上游父监督器，保持更新定时器及用户配置不变。
 
@@ -196,10 +393,18 @@ def recover(root):
         old = state['oldHead']
         if not re.fullmatch(r'[0-9a-f]{40}', old):
             raise RuntimeError('更新恢复日志中的提交无效')
-        for name in ('index.lock', 'HEAD.lock'):
-            (root / '.git' / name).unlink(missing_ok=True)
-        git(root, 'reset', '--hard', old)
-        backup = workspace(root) / 'dist.previous'
+        if state.get('mode') == 'host-source':
+            # 渠道源码模式没有 .git 可用，靠 tar 备份恢复整棵源码树。
+            # The channel-source path has no .git to reset; the tar backup restores the tree.
+            source_backup = workspace(root) / str(state.get('backup') or 'previous.tar.gz')
+            if not source_backup.exists():
+                raise RuntimeError('热更备份缺失，无法回滚，请用整包更新恢复运行时')
+            restore_tree(root, source_backup)
+        else:
+            for name in ('index.lock', 'HEAD.lock'):
+                (root / '.git' / name).unlink(missing_ok=True)
+            git(root, 'reset', '--hard', old)
+        backup = workspace(root) / str(state.get('dist') or 'dist.previous')
         if backup.exists():
             shutil.rmtree(root / 'frontend/dist', ignore_errors=True)
             backup.replace(root / 'frontend/dist')
@@ -360,10 +565,19 @@ def patch_service(module):
                                          f'{UPDATE_REPO_KEY}')
                 return ''
             repository = repositories[0]
+            # 渠道提交优先：它必然带着源码包与前端 dist，热更能真正装上；
+            # ls-remote 只作为渠道不可用时的兜底。手机直连 GitHub 的 git 传输
+            # 基本不可用，把它当主路径等于把「检查更新」做成必失败。
+            host = channel_source_target(self.root)
+            if host:
+                self._ls_remote_cache = (time.monotonic(), host)
+                self._ls_remote_error = ''
+                return host
             head = ''
             failure = ''
             try:
-                output = git(self.root, 'ls-remote', repository, f'refs/heads/{branch}', timeout=15)
+                output = git(self.root, 'ls-remote', mirror_url(repository),
+                             f'refs/heads/{branch}', timeout=15)
                 head = output.split()[0] if output else ''
             except (OSError, subprocess.SubprocessError) as error:
                 detail = (getattr(error, 'stderr', None) or str(error)).strip()
@@ -400,6 +614,122 @@ def patch_service(module):
                     'updatedAt': state.get('updatedAt'), 'requiresRuntimeUpdate': full}
 
         def _run(self, target):
+            if not tools_ready(self.root):
+                return super()._run(target)
+            # 渠道能给出该提交的源码包时走 HTTP 路径：手机到 GitHub 的 git 传输不可用，
+            # 这条路径才是能真正跑通的一条。
+            # Prefer the channel source archive whenever the channel has this commit:
+            # git transport does not work from the phone, this path does.
+            try:
+                host_target = channel_source_target(self.root)
+            except Exception:
+                host_target = ''
+            if host_target and host_target == target:
+                return self._run_from_host_source(target)
+            return self._run_from_git(target)
+
+        def _run_from_host_source(self, target):
+            """经宿主渠道源码包热更：不碰 git，也不在手机上编译前端。
+
+            Hot-updates from the host channel source archive: no git, no local frontend build.
+            """
+            from module.runtime.setting import State, mark_dependency_sync_pending
+            from module.runtime.startup_memory import mark_update_restart
+
+            def reload():
+                with State.restart_lock:
+                    if State._restart_requested:
+                        raise RuntimeError('WebUI 已请求重启')
+                    from module.api.lifecycle import clearup
+                    if not clearup():
+                        raise RuntimeError('运行中的任务未能安全停止')
+                    mark_update_restart()
+                    State.dependency_sync_event.set()
+                    State._restart_requested = True
+                    State.restart_event.set()
+
+            stage = workspace(self.root)
+            source = stage / 'source'
+            archive = stage / 'source.tar.xz'
+            backup = stage / 'previous.tar.gz'
+            suspended = False
+            journal = self.root / JOURNAL_FILE
+            try:
+                if State.restart_event is None or State.dependency_sync_event is None:
+                    raise RuntimeError('父监督器不可用，无法安全重启')
+                old_manifest = module.frontend_deploy.android_manifest(self.root)
+                old_commit = str(old_manifest.get('azurpilot_commit') or '')
+                if not re.fullmatch(r'[0-9a-f]{40}', old_commit):
+                    raise RuntimeError('当前运行时缺少提交记录，请更新整包运行时')
+                shutil.rmtree(stage, ignore_errors=True)
+                stage.mkdir(parents=True)
+
+                self._phase('git')
+                download_source(self.root, target, archive)
+                source.mkdir()
+                extract_source(archive, source)
+                archive.unlink(missing_ok=True)
+
+                self._phase('dist')
+                if not try_host_dist(module.frontend_deploy, source, target):
+                    build_frontend(module.frontend_deploy, source)
+                verify_candidate(self.root, source)
+
+                from module.runtime.process_manager import ProcessManager
+                names = [instance.config_name + '\n' for instance in ProcessManager.running_instances()]
+                mark_dependency_sync_pending()
+                module.atomic_write('./config/reloadalas', ''.join(names))
+                from module.api.lifecycle import clearup
+                suspended = True
+                if not clearup():
+                    raise RuntimeError('运行中的任务未能安全停止')
+
+                self._phase('manifest')
+                backup_tree(self.root, backup)
+                write_json(journal, {'mode': 'host-source', 'oldHead': old_commit,
+                                     'manifest': old_manifest, 'backup': backup.name,
+                                     'dist': 'dist.previous'})
+                (self.root / 'frontend/dist').replace(stage / 'dist.previous')
+                overlay_tree(source, self.root)
+                (source / 'frontend/dist').replace(self.root / 'frontend/dist')
+                new_manifest = dict(old_manifest)
+                new_manifest.update(
+                    azurpilot_commit=target,
+                    frontend_sha256=hashlib.sha256(
+                        (self.root / 'frontend/dist/index.html').read_bytes()).hexdigest(),
+                    uv_lock_sha256=hashlib.sha256((self.root / 'uv.lock').read_bytes()).hexdigest(),
+                    built_at_utc=now())
+                write_json(self.root / 'BUILD_MANIFEST', new_manifest)
+                self._phase('reload')
+                write_json(self.root / STATE_FILE, {'phase': 'done', 'result': 'updated',
+                                                    'target': target, 'error': '', 'updatedAt': now()})
+                reload()
+                journal.unlink(missing_ok=True)
+                shutil.rmtree(stage, ignore_errors=True)
+                module.logger.hr(f'[Android-热更] 完成，重载至 {target[:12]}')
+            except Exception as error:
+                module.logger.exception('[Android-热更] 渠道源码更新失败')
+                recover_error = None
+                try:
+                    if journal.exists():
+                        recover(self.root)
+                except Exception as rollback_error:
+                    recover_error = rollback_error
+                write_json(self.root / STATE_FILE, {
+                    'phase': 'done', 'result': 'failed', 'target': target,
+                    'error': (getattr(recover_error or error, 'stderr', None)
+                              or str(recover_error or error))[-300:],
+                    'updatedAt': now()})
+                if suspended and recover_error is None and not State._restart_requested:
+                    try:
+                        reload()
+                    except Exception:
+                        module.logger.exception('[Android-热更] 恢复任务失败')
+            finally:
+                if not journal.exists():
+                    shutil.rmtree(stage, ignore_errors=True)
+
+        def _run_from_git(self, target):
             if not tools_ready(self.root):
                 return super()._run(target)
             from module.runtime.setting import State, mark_dependency_sync_pending
