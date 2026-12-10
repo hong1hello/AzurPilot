@@ -107,7 +107,7 @@ export function AndroidUpdater({ note }: { note?: string }) {
         {' · '}
         {zh ? '渠道提交' : 'Channel'} <code>{channel ? channel.slice(0, 12) : '—'}</code>
       </p>
-      {state.error && <p role="alert" className="mismatch-note">{state.error}</p>}
+      {(error || state.error) && <p role="alert" className="mismatch-note">{error || state.error}</p>}
       {state.busy && <p className="muted">
         <RefreshCw size={14} className="spin"/>
         {' '}{zh ? '正在更新' : 'Updating'}
