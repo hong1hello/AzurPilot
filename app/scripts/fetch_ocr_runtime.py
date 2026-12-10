@@ -52,7 +52,9 @@ def digest(path):
 # is indistinguishable from "asset gone", so retry with backoff instead of failing
 # once; every attempt is checksum-verified. The success path adds no extra requests.
 ATTEMPTS = 5
-BACKOFF_SECONDS = (0, 10, 30, 60)
+# Maven Central 对并发拉取同一 release 资产会回 429；退避必须拉开到分钟级，
+# 否则重试本身就是在加剧限流（两个仓库同时构建时尤其明显）。
+BACKOFF_SECONDS = (0, 30, 90, 240)
 
 
 def download(name, url, expected):
