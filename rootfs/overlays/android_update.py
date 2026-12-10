@@ -253,18 +253,29 @@ def channel_source_target(root=None):
     return commit if manifest.get(SOURCE_TAR_KEY) else ''
 
 
-def download_source(root, target, destination, timeout=3600):
-    """下载与 target 匹配的渠道源码包并校验 SHA-256。
+def download_source(root, target, destination, timeout=3600, package_url=''):
+    """下载与 target 匹配的源码包并校验 SHA-256。
+
+    Args:
+        root: 运行时根目录（读渠道清单取期望哈希）。
+        target: 目标提交哈希。
+        destination: 落盘路径。
+        timeout: 单次下载超时。
+        package_url: 覆盖下载地址。远程控制端可以先用 PC 把包下好、起一个内网
+            直链传进来，手机只从局域网拉，避开手机到 GitHub 的慢链路。校验仍
+            用渠道清单里的 SHA-256，包内容必须与渠道一致。
 
     Raises:
         RuntimeError: 渠道没有该提交的源码包、下载失败或校验不符。
     """
     manifest = host_latest(root)
-    url = str(manifest.get(SOURCE_TAR_KEY) or '')
+    url = str(package_url or manifest.get(SOURCE_TAR_KEY) or '').strip()
     expected = str(manifest.get(SOURCE_SHA_KEY) or '').lower()
     commit = str(manifest.get('azurpilotCommit') or '')
     if not url:
         raise RuntimeError('宿主渠道未提供源码包（sourceUrl 缺失），请更新 APK')
+    if not url.startswith(('http://', 'https://')):
+        raise RuntimeError('源码包地址必须是 http(s) 直链')
     if commit and commit != target:
         raise RuntimeError('渠道源码包与目标提交不一致，稍后再试')
     digest = hashlib.sha256()
@@ -501,6 +512,42 @@ def patch_frontend(module):
     module.ensure_frontend = ensure_frontend
 
 
+def patch_router(module):
+    """给 WebSocket 路由追加远程热更命令，重复调用无副作用。
+
+    WebUI 前端走的是 ``api.request('方法名', 参数)`` 这套 RPC，命令表在
+    ``Router.methods`` 里；这里在实例化后注入两条：
+    ``android.updater.status`` 与 ``android.updater.apply``。参数里可选
+    ``packageUrl``，用于「PC 下好包、内网直链下发给手机」。
+
+    Args:
+        module: 已导入的 ``module.api.router`` 模块。
+    """
+    from module.api.protocol import Params
+
+    class ApplyParams(Params):
+        """android.updater.apply 的参数。"""
+
+        packageUrl: str = ''
+
+    original_init = module.Router.__init__
+
+    def init(self, *args, **kwargs):
+        original_init(self, *args, **kwargs)
+        from module.api.android_update import android_update_service
+        # setdefault 保证重复 patch 不会覆盖别人的同名命令
+        self.methods.setdefault(
+            'android.updater.status',
+            module.Method(Params, lambda _: android_update_service.status()))
+        self.methods.setdefault(
+            'android.updater.apply',
+            module.Method(ApplyParams,
+                          lambda x: android_update_service.apply(x.packageUrl), True))
+
+    if not getattr(module.Router, '_android_router_adapter', False):
+        module.Router.__init__ = init
+        module.Router._android_router_adapter = True
+
 def patch_service(module):
     """替换 Android 更新服务的准备与切换阶段，保留 HTTP 接口及上游重载协议。
 
@@ -628,6 +675,18 @@ def patch_service(module):
                 return self._run_from_host_source(target)
             return self._run_from_git(target)
 
+        def apply(self, package_url=''):
+            """受理一次更新；packageUrl 指定时从该地址取源码包。
+
+            Args:
+                package_url: 可选的源码包直链，远程控制端可用于喂内网包。
+
+            Returns:
+                dict: 父类返回的受理结果。
+            """
+            self._package_url = str(package_url or '').strip()
+            return super().apply()
+
         def _run_from_host_source(self, target):
             """经宿主渠道源码包热更：不碰 git，也不在手机上编译前端。
 
@@ -665,7 +724,8 @@ def patch_service(module):
                 stage.mkdir(parents=True)
 
                 self._phase('git')
-                download_source(self.root, target, archive)
+                download_source(self.root, target, archive,
+                                package_url=getattr(self, '_package_url', ''))
                 source.mkdir()
                 extract_source(archive, source)
                 archive.unlink(missing_ok=True)
@@ -859,7 +919,8 @@ class _Finder(importlib.abc.MetaPathFinder):
     """只适配前端部署和 Android 更新模块。 / Adapts only frontend deployment and Android updates."""
 
     _android_update_adapter = True
-    patches = {'deploy.frontend': patch_frontend, 'module.api.android_update': patch_service}
+    patches = {'deploy.frontend': patch_frontend, 'module.api.android_update': patch_service,
+               'module.api.router': patch_router}
 
     def find_spec(self, fullname, path, target=None):
         if fullname not in self.patches:

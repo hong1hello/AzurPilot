@@ -152,6 +152,13 @@ install -m 0644 "$REPO_ROOT/rootfs/overlays/android_update.py" "$ROOTFS_DIR/opt/
 guest /bin/sh -c 'cd /opt/azurpilot && .venv/bin/python -m module.config.config_updater'
 
 FRONTEND="$ROOTFS_DIR/opt/azurpilot/frontend"
+# 远程热更面板：Android 宿主接管运行时更新后，原生更新器只剩一句「由宿主管理」，
+# 远程控制端既看不到版本也没法触发更新。构建期把面板组件放进前端源码并挂到更新器页。
+# Remote hot-update panel: with the host owning runtime updates the native updater
+# shows nothing actionable, so the panel is injected into the frontend source here.
+install -m 0644 "$REPO_ROOT/rootfs/frontend-patches/AndroidUpdater.tsx" \
+    "$FRONTEND/src/pages/AndroidUpdater.tsx"
+python3 "$REPO_ROOT/rootfs/build/patch-android-updater.py" "$FRONTEND"
 # npm 缓存同样外移宿主目录，随 uv-cache 一起交给 actions/cache 跨构建复用。
 guest /bin/sh -c 'cd /opt/azurpilot/frontend && npm ci --cache /opt/npm-cache --no-audit --no-fund && npm run build'
 # 复用上游 deploy/frontend.py 自己的指纹逻辑计算前端源码指纹，随 dist 打包，

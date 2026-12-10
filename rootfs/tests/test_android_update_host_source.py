@@ -87,6 +87,73 @@ class ChannelTargetTest(unittest.TestCase):
                 self.assertEqual("", target.channel_source_target())
 
 
+class RouterPatchTest(unittest.TestCase):
+    """验证远程热更命令确实挂进了 WebSocket 路由表。"""
+
+    def _patch(self, repeat=1):
+        import types
+
+        class FakeParams:
+            """p.Params 的最小替身，允许被子类化。"""
+
+            def __init__(self, **values):
+                self.__dict__.update(values)
+
+        class FakeMethod:
+            def __init__(self, params, handler, mutates=False, local_only=False, data_channel=False):
+                self.params, self.handler = params, handler
+                self.mutates, self.local_only, self.data_channel = mutates, local_only, data_channel
+
+        class FakeRouter:
+            def __init__(self):
+                self.methods = {}
+
+        service_module = types.ModuleType('module.api.android_update')
+
+        class FakeService:
+            def status(self):
+                return {'available': True}
+
+            def apply(self, package_url=''):
+                return {'accepted': True, 'packageUrl': package_url}
+
+        service_module.android_update_service = FakeService()
+        protocol_module = types.ModuleType('module.api.protocol')
+        protocol_module.Params = FakeParams
+        api_package = types.ModuleType('module.api')
+        api_package.__path__ = []
+
+        fake_router_module = types.SimpleNamespace(Router=FakeRouter, Method=FakeMethod)
+        with mock.patch.dict(sys.modules, {
+            'module': types.ModuleType('module'),
+            'module.api': api_package,
+            'module.api.protocol': protocol_module,
+            'module.api.android_update': service_module,
+        }):
+            for _ in range(repeat):
+                target.patch_router(fake_router_module)
+            router = FakeRouter()
+        return router
+
+    def test_commands_are_registered(self) -> None:
+        router = self._patch()
+        self.assertIn('android.updater.status', router.methods)
+        self.assertIn('android.updater.apply', router.methods)
+        self.assertTrue(router.methods['android.updater.apply'].mutates)
+
+    def test_patch_is_idempotent(self) -> None:
+        # 重复装卸（启动脚本可能多次触发）不应重复包装 __init__ 或丢命令
+        router = self._patch(repeat=2)
+        self.assertIn('android.updater.status', router.methods)
+        self.assertIn('android.updater.apply', router.methods)
+
+    def test_package_url_is_forwarded(self) -> None:
+        router = self._patch()
+        handler = router.methods['android.updater.apply'].handler
+        result = handler(router.methods['android.updater.apply'].params(packageUrl='http://lan/pkg.tar.xz'))
+        self.assertEqual('http://lan/pkg.tar.xz', result['packageUrl'])
+
+
 class MirrorUrlTest(unittest.TestCase):
     def test_prefixes_only_github_urls(self) -> None:
         with mock.patch.dict(os.environ, {"AZURPILOT_ANDROID_GIT_MIRROR": "https://ghproxy.net/"}):

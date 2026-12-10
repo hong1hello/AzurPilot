@@ -518,7 +518,7 @@
     <string name="ap_updater_cancel">取消更新</string>
     <string name="ap_updater_commits">提交紀錄（共 %1$d）</string>
     <string name="ap_updater_managed">由 App 整包更新</string>
-    <string name="ap_updater_managed_hint">Android 版的執行環境會隨 App 一起更新，這裡不提供熱更。</string>
+    <string name="ap_updater_managed_hint">Android 版的執行環境會隨 App 一起更新，這裡不提供熱更。可在任意裝置的 WebUI「更新器」頁面遠端觸發程式碼更新，也能在那裡填入已下載好的原始碼包直鏈。</string>
     <string name="ap_updater_current">已是最新</string>
     <string name="ap_updater_behind">有 %1$d 個新提交</string>
     <string name="ap_page_prev">上一頁</string>
