@@ -271,6 +271,11 @@ class AzurPilotRunController(
     fun applyHotUpdate() {
         scope.launch(AppDispatchers.IO) {
             if (autoUpdateBusy.value || !tryBeginHotUpdate()) return@launch
+            // 快照必须在 POST 之前取：受理后状态立刻变 busy，localHead 还是更新前的值。
+            // The snapshot must be taken before the POST: the state turns busy right
+            // after acceptance, while localHead still holds the pre-update commit.
+            val beforeHead = _hotUpdate.value?.localHead
+            val targetHead = _hotUpdate.value?.upstreamHead
             try {
                 val conn = URL("$BASE/update/apply").openConnection() as HttpURLConnection
                 try {
@@ -292,11 +297,26 @@ class AzurPilotRunController(
                     conn.disconnect()
                 }
                 val deadline = SystemClock.elapsedRealtime() + HOT_UPDATE_TIMEOUT_MS
+                var outcome: HotUpdateOutcome = HotUpdateOutcome.Pending
                 while (SystemClock.elapsedRealtime() < deadline) {
                     delay(3_000)
                     val status = fetchHotUpdateState() ?: continue
                     _hotUpdate.value = status
-                    if (!status.busy) break
+                    // 只看 busy 会把「跑完但没换版本」当成功，这里要求本地提交真的变了。
+                    // Polling only `busy` treats "finished without switching" as success;
+                    // require the installed commit to have actually changed.
+                    outcome = judgeHotUpdate(
+                        beforeHead = beforeHead,
+                        targetHead = targetHead,
+                        installedHead = status.localHead,
+                        error = status.error,
+                        busy = status.busy,
+                    )
+                    if (outcome != HotUpdateOutcome.Pending) break
+                }
+                if (outcome is HotUpdateOutcome.Failed) {
+                    Timber.w("hot update did not land: %s", outcome.message)
+                    _hotUpdate.update { it?.copy(error = outcome.message) }
                 }
             } catch (error: Exception) {
                 Timber.w(error, "hot update apply failed")
