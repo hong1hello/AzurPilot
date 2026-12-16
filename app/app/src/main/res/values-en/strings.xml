@@ -525,7 +525,7 @@
     <string name="ap_updater_cancel">Cancel update</string>
     <string name="ap_updater_commits">Commits (%1$d)</string>
     <string name="ap_updater_managed">Updated with the app</string>
-    <string name="ap_updater_managed_hint">On Android the runtime ships with the app. You can trigger a code update remotely from the WebUI updater page on any device, and paste a pre-downloaded source archive URL there. If the panel stays on “Reading status…”, the runtime is still the old one — install this version's full package.</string>
+    <string name="ap_updater_managed_hint">On Android the runtime ships with the app. You can trigger a code update remotely from the WebUI updater page on any device, and paste a pre-downloaded source archive URL there. If the panel stays on “Reading status…”, the runtime is still the old one; install the full package of this version.</string>
     <string name="ap_updater_current">Up to date</string>
     <string name="ap_updater_behind">%1$d new commits</string>
     <string name="ap_page_prev">Previous</string>
