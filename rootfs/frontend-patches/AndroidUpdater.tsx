@@ -14,10 +14,18 @@ import { api } from '../api/client'
 import { useApp, useConnection } from '../app/context'
 
 /**
- * 上游的 `api.request` 受 `keyof Results & keyof Parameters` 约束，新命令不在
- * 那份类型表里；这里保留运行时行为、只在类型层放宽，避免改上游 types.ts。
+ * 通过 `api` 发起一次 RPC。
+ *
+ * 两个坑都在这里：
+ * 1. `api.request` 是**实例方法**，内部读 `this.socket` / `this.control`。
+ *    不能写成 `const rpc = api.request` 再 `rpc(...)`——那样 `this` 是 undefined，
+ *    会抛 `Cannot read properties of undefined (reading 'socket')`。
+ *    必须以 `api.request(...)` 的形式调用，让接收者保持为 `api`。
+ * 2. 它的签名受 `keyof Results & keyof Parameters` 约束，新命令不在那份类型表里，
+ *    这里在类型层放宽，避免改上游 `types.ts`。
  */
-const rpc = api.request as unknown as (method: string, params: unknown) => Promise<unknown>
+const rpc = (method: string, params: unknown): Promise<unknown> =>
+  api.request(method as never, params as never) as unknown as Promise<unknown>
 
 /** `android.updater.status` 的返回结构。 */
 interface AndroidUpdateState {
