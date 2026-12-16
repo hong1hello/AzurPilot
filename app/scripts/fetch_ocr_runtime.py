@@ -72,8 +72,13 @@ def download(name, urls, expected):
     Args:
         name: 缓存文件名。
         urls: 候选地址，按次序轮换；单个地址连续失败会换下一个。
+            也接受单个字符串 —— SOURCES 里多数条目仍是 (url, sha) 形式，
+            `download(name, *source)` 会把字符串直接传进来，这里统一成列表，
+            否则 `urls[0]` 取到的是首字符，urllib 会报 unknown url type: 'h'。
         expected: 期望的 SHA-256。
     """
+    if isinstance(urls, str):
+        urls = [urls]
     cache = OUTPUT / "downloads"
     cache.mkdir(parents=True, exist_ok=True)
     target = cache / name
