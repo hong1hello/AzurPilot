@@ -28,7 +28,16 @@ SOURCES = {
         "7c1cf0e466daccebb884e2b7dc626ac263103adb7f2a51912d7b1f69d4012615",
     ),
     "qnn-runtime.aar": (
-        "https://repo.maven.apache.org/maven2/com/qualcomm/qti/qnn-runtime/2.40.0/qnn-runtime-2.40.0.aar",
+        # Maven Central 的边缘节点会交替回 404 / 429（Cloudflare 缓存刷新 + 并发限流），
+        # 单源重试五次仍可能全败。列出三个镜像，逐次轮换。
+        # Maven Central edges alternate between 404 and 429 (cache rotation plus
+        # concurrency limits), so a single URL can fail all five attempts. Rotate
+        # through three mirrors instead.
+        [
+            "https://repo.maven.apache.org/maven2/com/qualcomm/qti/qnn-runtime/2.40.0/qnn-runtime-2.40.0.aar",
+            "https://repo1.maven.org/maven2/com/qualcomm/qti/qnn-runtime/2.40.0/qnn-runtime-2.40.0.aar",
+            "https://maven.aliyun.com/repository/public/com/qualcomm/qti/qnn-runtime/2.40.0/qnn-runtime-2.40.0.aar",
+        ],
         "a39572b77013f2c58657d05f08cad36ab256cc44402df746de5850b3b6d94397",
     ),
     "neuropilot.tar.gz": (
@@ -57,8 +66,14 @@ ATTEMPTS = 5
 BACKOFF_SECONDS = (0, 30, 90, 240)
 
 
-def download(name, url, expected):
-    """下载完整文件并校验，失败不留下可用缓存。 / Downloads and verifies complete files."""
+def download(name, urls, expected):
+    """下载完整文件并校验，失败不留下可用缓存；多源轮换。
+
+    Args:
+        name: 缓存文件名。
+        urls: 候选地址，按次序轮换；单个地址连续失败会换下一个。
+        expected: 期望的 SHA-256。
+    """
     cache = OUTPUT / "downloads"
     cache.mkdir(parents=True, exist_ok=True)
     target = cache / name
@@ -71,7 +86,8 @@ def download(name, url, expected):
         if delay:
             print(f"Retrying {name} in {delay}s (attempt {attempt}/{ATTEMPTS})", flush=True)
             time.sleep(delay)
-        print(f"Downloading {name} (attempt {attempt}/{ATTEMPTS})", flush=True)
+        url = urls[(attempt - 1) % len(urls)]
+        print(f"Downloading {name} from {url} (attempt {attempt}/{ATTEMPTS})", flush=True)
         try:
             with urllib.request.urlopen(url, timeout=120) as response, temporary.open("wb") as out:
                 shutil.copyfileobj(response, out)
