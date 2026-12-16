@@ -101,13 +101,15 @@ export function AndroidUpdater({ note }: { note?: string }) {
       <ActionHint busy={state?.busy === true} zh={zh}/>
     </div>
     {note && <p className="panel-note">{note}</p>}
-    {!state ? <p className="muted">{zh ? '读取状态…' : 'Reading status…'}</p> : <>
+    {/* 错误必须独立于 state：命令未注册时 state 永远是 undefined，
+        之前把错误放在 state 分支里，结果界面只会一直停在「读取状态…」。 */}
+    {(error || state?.error) && <p role="alert" className="mismatch-note">{error || state?.error}</p>}
+    {!state ? (!error && <p className="muted">{zh ? '读取状态…' : 'Reading status…'}</p>) : <>
       <p className="muted">
         {zh ? '本地提交' : 'Local'} <code>{local ? local.slice(0, 12) : '—'}</code>
         {' · '}
         {zh ? '渠道提交' : 'Channel'} <code>{channel ? channel.slice(0, 12) : '—'}</code>
       </p>
-      {(error || state.error) && <p role="alert" className="mismatch-note">{error || state.error}</p>}
       {state.busy && <p className="muted">
         <RefreshCw size={14} className="spin"/>
         {' '}{zh ? '正在更新' : 'Updating'}

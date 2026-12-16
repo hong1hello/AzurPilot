@@ -122,6 +122,9 @@ class RouterPatchTest(unittest.TestCase):
         protocol_module.Params = FakeParams
         api_package = types.ModuleType('module.api')
         api_package.__path__ = []
+        # register_commands 会 from module.api.router import Method，必须给一个可导入的替身
+        router_module = types.ModuleType('module.api.router')
+        router_module.Method = FakeMethod
 
         fake_router_module = types.SimpleNamespace(Router=FakeRouter, Method=FakeMethod)
         with mock.patch.dict(sys.modules, {
@@ -129,11 +132,68 @@ class RouterPatchTest(unittest.TestCase):
             'module.api': api_package,
             'module.api.protocol': protocol_module,
             'module.api.android_update': service_module,
+            'module.api.router': router_module,
         }):
             for _ in range(repeat):
                 target.patch_router(fake_router_module)
             router = FakeRouter()
         return router
+
+    def test_gateway_registers_when_router_was_built_before_patch(self) -> None:
+        """Router 实例早于 patch 存在时，Gateway 构造必须补注册。"""
+        import types
+
+        class FakeParams:
+            def __init__(self, **values):
+                self.__dict__.update(values)
+
+        class FakeMethod:
+            def __init__(self, params, handler, mutates=False, local_only=False, data_channel=False):
+                self.params, self.handler = params, handler
+                self.mutates = mutates
+
+        class FakeRouter:
+            def __init__(self):
+                self.methods = {}
+
+        class FakeGateway:
+            def __init__(self, router, password=''):
+                self.router, self.password = router, password
+
+        service_module = types.ModuleType('module.api.android_update')
+
+        class FakeService:
+            def status(self):
+                return {}
+
+            def apply(self, package_url=''):
+                return {}
+
+        service_module.android_update_service = FakeService()
+        protocol_module = types.ModuleType('module.api.protocol')
+        protocol_module.Params = FakeParams
+        api_package = types.ModuleType('module.api')
+        api_package.__path__ = []
+        router_package = types.ModuleType('module.api.router')
+        router_package.Method = FakeMethod
+
+        fake_router = types.SimpleNamespace(Router=FakeRouter, Method=FakeMethod)
+        fake_socket = types.SimpleNamespace(Gateway=FakeGateway)
+        with mock.patch.dict(sys.modules, {
+            'module': types.ModuleType('module'),
+            'module.api': api_package,
+            'module.api.protocol': protocol_module,
+            'module.api.android_update': service_module,
+            'module.api.router': router_package,
+        }):
+            # Router 先建好（模拟模块已导入、实例已存在的情形），再装补丁
+            router = FakeRouter()
+            target.patch_router(fake_router)
+            target.patch_gateway(fake_socket)
+            self.assertEqual({}, router.methods, "补丁前不应有命令")
+            FakeGateway(router, 'pw')
+        self.assertIn('android.updater.status', router.methods)
+        self.assertIn('android.updater.apply', router.methods)
 
     def test_commands_are_registered(self) -> None:
         router = self._patch()

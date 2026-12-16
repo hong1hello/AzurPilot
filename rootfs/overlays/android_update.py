@@ -512,41 +512,76 @@ def patch_frontend(module):
     module.ensure_frontend = ensure_frontend
 
 
-def patch_router(module):
-    """给 WebSocket 路由追加远程热更命令，重复调用无副作用。
+def register_commands(router):
+    """把远程热更命令注入 Router 实例，重复调用无副作用。
 
-    WebUI 前端走的是 ``api.request('方法名', 参数)`` 这套 RPC，命令表在
-    ``Router.methods`` 里；这里在实例化后注入两条：
-    ``android.updater.status`` 与 ``android.updater.apply``。参数里可选
-    ``packageUrl``，用于「PC 下好包、内网直链下发给手机」。
+    WebUI 前端走 ``api.request('方法名', 参数)`` 这套 RPC，命令表在
+    ``Router.methods``。两个入口都会调它：``Router.__init__`` 与 ``Gateway.__init__``
+    ——前者可能在模块已导入、实例已建好之后才 patch 到，后者拿到的是
+    ``create_app`` 里刚建好的实例，时序上一定晚于 Router 构造。
 
     Args:
-        module: 已导入的 ``module.api.router`` 模块。
+        router: 已构造完成的 ``Router`` 实例。
     """
     from module.api.protocol import Params
+    from module.api.router import Method
+    from module.api.android_update import android_update_service
 
     class ApplyParams(Params):
         """android.updater.apply 的参数。"""
 
         packageUrl: str = ''
 
+    methods = getattr(router, 'methods', None)
+    if not isinstance(methods, dict):
+        return
+    # setdefault 保证重复 patch 不会覆盖别人的同名命令
+    methods.setdefault(
+        'android.updater.status',
+        Method(Params, lambda _: android_update_service.status()))
+    methods.setdefault(
+        'android.updater.apply',
+        Method(ApplyParams,
+               lambda x: android_update_service.apply(x.packageUrl), True))
+
+
+def patch_router(module):
+    """在 Router 构造后注入命令。
+
+    Args:
+        module: 已导入的 ``module.api.router`` 模块。
+    """
     original_init = module.Router.__init__
 
     def init(self, *args, **kwargs):
         original_init(self, *args, **kwargs)
-        from module.api.android_update import android_update_service
-        # setdefault 保证重复 patch 不会覆盖别人的同名命令
-        self.methods.setdefault(
-            'android.updater.status',
-            module.Method(Params, lambda _: android_update_service.status()))
-        self.methods.setdefault(
-            'android.updater.apply',
-            module.Method(ApplyParams,
-                          lambda x: android_update_service.apply(x.packageUrl), True))
+        register_commands(self)
 
     if not getattr(module.Router, '_android_router_adapter', False):
         module.Router.__init__ = init
         module.Router._android_router_adapter = True
+
+
+def patch_gateway(module):
+    """在 Gateway 构造后补一次注册，作为 Router.__init__ 包装失效时的兜底。
+
+    ``create_app`` 里先 ``Router(...)`` 再 ``Gateway(router, password)``；如果
+    Router 的构造早于本模块的 patch（模块已导入过），__init__ 包装就落空，
+    命令表里没有这两条，前端只会一直停在「读取状态…」。
+
+    Args:
+        module: 已导入的 ``module.api.socket`` 模块。
+    """
+    original_init = module.Gateway.__init__
+
+    def init(self, router, *args, **kwargs):
+        original_init(self, router, *args, **kwargs)
+        if router is not None:
+            register_commands(router)
+
+    if not getattr(module.Gateway, '_android_gateway_adapter', False):
+        module.Gateway.__init__ = init
+        module.Gateway._android_gateway_adapter = True
 
 def patch_service(module):
     """替换 Android 更新服务的准备与切换阶段，保留 HTTP 接口及上游重载协议。
@@ -920,7 +955,7 @@ class _Finder(importlib.abc.MetaPathFinder):
 
     _android_update_adapter = True
     patches = {'deploy.frontend': patch_frontend, 'module.api.android_update': patch_service,
-               'module.api.router': patch_router}
+               'module.api.router': patch_router, 'module.api.socket': patch_gateway}
 
     def find_spec(self, fullname, path, target=None):
         if fullname not in self.patches:
